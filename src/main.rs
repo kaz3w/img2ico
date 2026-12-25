@@ -10,13 +10,26 @@ use image::{DynamicImage, ImageEncoder, RgbaImage};
 #[derive(Parser, Debug)]
 #[command(name = "png2ico", version, about)]
 struct Args {
-    /// 入力する画像ファイル(.png / .jpg / .jpeg、複数指定可・全画像を1つの .ico にまとめる)
+    /// 入力する画像ファイル、またはフォルダ(.png / .jpg / .jpeg)。
+    /// ファイルを複数指定した場合は全画像を1つの .ico にまとめる。
+    /// フォルダを指定した場合、または --output-dir を指定した場合は、
+    /// 各ファイルを個別の .ico に変換する。
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 
     /// 出力する .ico ファイル(省略時は最初の入力ファイル名の .ico)
-    #[arg(short, long)]
+    /// --output-dir とは同時に指定できない
+    #[arg(short, long, conflicts_with = "output_dir")]
     output: Option<PathBuf>,
+
+    /// 出力先のフォルダ。指定すると各入力を個別の .ico に変換してこの
+    /// フォルダに書き出す(存在しなければ作成する)
+    #[arg(short = 'd', long)]
+    output_dir: Option<PathBuf>,
+
+    /// 入力にフォルダを指定したとき、サブフォルダも再帰的に探索する
+    #[arg(short, long)]
+    recursive: bool,
 
     /// 生成するサイズのカンマ区切りリスト(例: 16,32,48,256)。
     /// 指定すると各サイズにリサイズして1枚の .ico に格納する。
@@ -173,20 +186,138 @@ fn sizes_for(img: &DynamicImage, requested: &[u32], as_bmp: bool) -> Vec<u32> {
     vec![w.clamp(1, 256)]
 }
 
-fn run(args: &Args) -> Result<()> {
-    let mut images: Vec<IcoImage> = Vec::new();
+fn is_supported(path: &Path) -> bool {
+    path.extension().map(|e| {
+        let e = e.to_string_lossy().to_ascii_lowercase();
+        matches!(e.as_str(), "png" | "jpg" | "jpeg")
+    }) == Some(true)
+}
 
+/// フォルダ内の対応画像を列挙する(名前順)。recursive ならサブフォルダも辿る。
+fn collect_dir(dir: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let entries = fs::read_dir(&d)
+            .with_context(|| format!("フォルダを読み取れません: {}", d.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("読み取りに失敗: {}", d.display()))?;
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if recursive {
+                    stack.push(path);
+                }
+            } else if is_supported(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 1 ファイルを変換して .ico を書き出す。成否を返す。
+fn convert_one(input: &Path, output: &Path, args: &Args) -> Result<()> {
+    let img = image::open(input)
+        .with_context(|| format!("読み込みに失敗しました: {}", input.display()))?;
+    let mut images: Vec<IcoImage> = Vec::new();
+    for size in sizes_for(&img, &args.sizes, args.bmp) {
+        images.push(make_image(&img, size, args.bmp)?);
+    }
+    images.sort_by_key(|a| std::cmp::Reverse(a.width.max(a.height)));
+
+    let ico = build_ico(&images)?;
+    fs::write(output, &ico)
+        .with_context(|| format!("書き出しに失敗しました: {}", output.display()))?;
+
+    let sizes: Vec<String> = images
+        .iter()
+        .map(|i| format!("{}x{}", i.width, i.height))
+        .collect();
+    println!(
+        "{} -> {}({} エントリ: {})",
+        input.display(),
+        output.display(),
+        images.len(),
+        sizes.join(", "),
+    );
+    Ok(())
+}
+
+/// 各ファイルを個別の .ico に変換する(フォルダ入力・--output-dir 指定時)。
+fn run_batch(files: &[PathBuf], args: &Args) -> Result<()> {
+    let out_dir = args.output_dir.as_deref();
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("出力フォルダを作成できません: {}", dir.display()))?;
+    }
+
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for file in files {
+        let stem = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "icon".to_string());
+        let output = match out_dir {
+            Some(dir) => dir.join(format!("{stem}.ico")),
+            // --output-dir なしなら入力ファイルと同じ場所に出す
+            None => file.with_extension("ico"),
+        };
+        if let Err(e) = convert_one(file, &output, args) {
+            eprintln!("エラー: {e:#}");
+            failed += 1;
+        } else {
+            ok += 1;
+        }
+    }
+    println!("完了:{ok} 件変換、{failed} 件失敗");
+    if failed > 0 {
+        bail!("{} 件の変換に失敗しました", failed);
+    }
+    Ok(())
+}
+
+fn run(args: &Args) -> Result<()> {
+    // 入力を展開する:フォルダは中身の画像に、ファイルはそのまま
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut batch = args.output_dir.is_some();
     for input in &args.inputs {
-        let supported = input.extension().map(|e| {
-            let e = e.to_string_lossy().to_ascii_lowercase();
-            matches!(e.as_str(), "png" | "jpg" | "jpeg")
-        });
-        if !supported.unwrap_or(false) {
+        if input.is_dir() {
+            batch = true;
+            let found = collect_dir(input, args.recursive)
+                .with_context(|| format!("フォルダを処理できません: {}", input.display()))?;
+            if found.is_empty() {
+                eprintln!(
+                    "警告:{} に対応する画像(.png / .jpg / .jpeg)が見つかりませんでした",
+                    input.display()
+                );
+            }
+            files.extend(found);
+        } else if !input.exists() {
+            bail!("ファイルまたはフォルダが見つかりません: {}", input.display());
+        } else if !is_supported(input) {
             bail!(
                 "対応している拡張子は .png / .jpg / .jpeg です: {}",
                 input.display()
             );
+        } else {
+            files.push(input.clone());
         }
+    }
+
+    if files.is_empty() {
+        bail!("変換対象の画像がありません");
+    }
+
+    if batch {
+        return run_batch(&files, args);
+    }
+
+    // 従来動作:複数ファイルを 1 つの .ico にまとめる
+    let mut images: Vec<IcoImage> = Vec::new();
+    for input in &files {
         let img = image::open(input)
             .with_context(|| format!("読み込みに失敗しました: {}", input.display()))?;
         for size in sizes_for(&img, &args.sizes, args.bmp) {
@@ -198,8 +329,7 @@ fn run(args: &Args) -> Result<()> {
     images.sort_by_key(|a| std::cmp::Reverse(a.width.max(a.height)));
 
     let output = args.output.clone().unwrap_or_else(|| {
-        let first = &args.inputs[0];
-        let stem = first
+        let stem = files[0]
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "icon".to_string());

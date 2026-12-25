@@ -25,6 +25,15 @@ png2ico icon.png -o app.ico --sizes 16,32,48,256
 # 複数の画像を 1 つの .ico にまとめる(大きい順に並ぶ・PNG と JPEG の混在も可)
 png2ico small.png large.jpg -o app.ico
 
+# フォルダ内の一括変換(各画像を個別の .ico にして --output-dir に出す)
+png2ico ./icons -d ./ico_out --sizes 16,32,48,256
+
+# --output-dir なしなら入力と同じ場所に .ico を作る
+png2ico ./icons --sizes 32
+
+# サブフォルダも再帰的に探索する
+png2ico ./icons -d ./ico_out -r
+
 # 古い Windows 向けに BMP(BGRA + AND マスク)形式で格納する
 png2ico icon.png -o legacy.ico --sizes 16,32,48 --bmp
 ```
@@ -33,8 +42,10 @@ png2ico icon.png -o legacy.ico --sizes 16,32,48 --bmp
 
 | オプション | 説明 |
 | --- | --- |
-| 入力 | `.png` / `.jpg` / `.jpeg` に対応。複数指定すると全部を 1 つの `.ico` にまとめる |
-| `-o, --output <PATH>` | 出力先。省略時は最初の入力ファイル名の `.ico` |
+| 入力 | `.png` / `.jpg` / `.jpeg` に対応。ファイルを複数指定すると全部を 1 つの `.ico` にまとめる。フォルダを指定すると各ファイルを個別の `.ico` に変換する |
+| `-o, --output <PATH>` | 出力先。省略時は最初の入力ファイル名の `.ico`(`--output-dir` と排他) |
+| `-d, --output-dir <DIR>` | 出力先のフォルダ。指定すると各入力を個別の `.ico` に変換して書き出す(存在しなければ作成) |
+| `-r, --recursive` | 入力フォルダのサブフォルダも再帰的に探索する |
 | `-s, --sizes <16,32,...>` | リサイズして格納するサイズ(1〜256、カンマ区切り)。省略時は入力サイズのまま |
 | `--bmp` | PNG ではなく BMP 形式で格納(256x256 は不可) |
 
